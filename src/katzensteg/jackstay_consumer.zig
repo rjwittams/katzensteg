@@ -110,6 +110,12 @@ pub fn main(init: std.process.Init) !void {
         if (!control.clean) std.log.warn("Jackstay input cleanup unconfirmed at presenter exit", .{});
         control.deinit();
     };
+    // A standalone presenter owns its terminal, so the command key quits it
+    // even when the source is observation-only.
+    const command_input = rt.enableCommandInput() catch |err| blk: {
+        std.log.warn("command mode unavailable: {any}", .{err});
+        break :blk false;
+    };
     var input_adopted = false;
     var displayed: std.ArrayList(u8) = .empty;
     defer displayed.deinit(init.gpa);
@@ -136,6 +142,14 @@ pub fn main(init: std.process.Init) !void {
                 };
             }
             if ((control.closed or control.closing) and rt.input_supported) rt.disableSourceInput();
+        }
+        if (command_input) {
+            if (rt.commandQuitRequested()) break;
+            // Without a live controller nothing consumes the queue. Command
+            // keys act as they are parsed and never queue, so this drops only
+            // input meant for the source.
+            const consuming = if (controller) |*control| !control.closed else false;
+            if (!consuming) rt.discardSourceInput();
         }
         if (rt.shouldCaptureExternalFrame()) {
             shared.mutex.lock();

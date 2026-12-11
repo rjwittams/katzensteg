@@ -463,6 +463,57 @@ class PublisherInput(unittest.TestCase):
             os.close(master)
             reader.join(timeout=2)
 
+    def test_direct_terminal_presenter_quits_from_command_mode(self):
+        # The presenter owns its terminal: Ctrl-] q quits it, with or without
+        # source input, and neither key reaches the source. Small frames keep
+        # the pty's inline uploads from delaying input reads. An observer is
+        # ready at its first frame, while capability probes that this pty
+        # never answers may still discard input, so it repeats the command.
+        for mode, ready in ((None, b"\x1b[?1004h"), ("--observe", b"\x1b_G")):
+            with self.subTest(mode=mode):
+                app = self.app(2, height=48)
+                master, slave = pty.openpty()
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480))
+                def controlling_terminal():
+                    os.setsid()
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                viewer = subprocess.Popen([str(ROOT / "zig-out/bin/katzensteg"), "jackstay-source", str(app.source)] + ([mode] if mode else []), stdin=slave, stdout=slave, stderr=slave, preexec_fn=controlling_terminal, env=dict(os.environ, KATZENSTEG_REPO=str(ROOT)))
+                os.close(slave)
+                output = bytearray()
+                def drain():
+                    while True:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError:
+                            return
+                        if not data:
+                            return
+                        output.extend(data)
+                reader = threading.Thread(target=drain, daemon=True)
+                reader.start()
+                try:
+                    deadline = time.monotonic() + 8
+                    while ready not in output:
+                        assert viewer.poll() is None and time.monotonic() < deadline
+                        time.sleep(.01)
+                    deadline = time.monotonic() + 10
+                    while True:
+                        os.write(master, b"\x1d")
+                        os.write(master, b"q")
+                        try:
+                            self.assertEqual(viewer.wait(timeout=10 if mode is None else .5), 0)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if mode is None or time.monotonic() > deadline:
+                                raise
+                    self.assertFalse([e for e in app.events() if e["event"] in ("key", "text")])
+                finally:
+                    if viewer.poll() is None:
+                        os.killpg(viewer.pid, signal.SIGKILL)
+                    viewer.wait()
+                    os.close(master)
+                    reader.join(timeout=2)
+
     def test_presenter_controls_sdl_publisher_in_both_hosted_modes(self):
         for version in (2, 3):
             for placeholder in (False, True):
