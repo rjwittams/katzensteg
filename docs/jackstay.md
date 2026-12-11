@@ -12,7 +12,7 @@ input by default and remains observation-only when the source refuses it cleanly
 
 The dependency revision and C ABI are pinned in
 [`profiles/jackstay-dependency.json`](../profiles/jackstay-dependency.json).
-Prepare the ABI 0.17 headers and shared library, then enable the connectors:
+Prepare the ABI 0.19 headers and shared library, then enable the connectors:
 
 ```sh
 ks_jackstay_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/katzensteg/jackstay"
