@@ -243,7 +243,7 @@ class PublisherInput(unittest.TestCase):
             fn = getattr(cls.lib, name); fn.argtypes = args
             fn.restype = None if name.endswith(("close", "destroy")) else C.c_int32
         assert (C.sizeof(Config), C.sizeof(Event), C.sizeof(Status), C.sizeof(TrackOffer)) == (56, 168, 56, 64)
-        assert cls.lib.ft_abi_version() == 17
+        assert cls.lib.ft_abi_version() == 19
         cls.temp = tempfile.TemporaryDirectory(prefix="ks-input-", dir="/tmp")
         cls.folder = Path(cls.temp.name)
         profiles = {}
