@@ -38,6 +38,11 @@ const AppPostmix = struct { callback: sdl.SDL_AudioPostmixCallback = null, userd
 const Device = struct {
     /// SDL's logical device ID; 0 for a free record.
     id: sdl.SDL_AudioDeviceID = 0,
+    /// Under `devices_mutex`. Lookups only hand out open records.
+    state: enum { opening, open, closing } = .opening,
+    /// Under `devices_mutex`: wrappers using the record after the table lock
+    /// is dropped. `release` frees it only once this is 0.
+    refs: u32 = 0,
     /// From `SDL_OpenAudioDeviceStream`: destroying it closes the device.
     device_stream: ?*sdl.SDL_AudioStream = null,
     model: *audio_model.Model = undefined,
@@ -63,6 +68,8 @@ const Device = struct {
 var devices: [audio_model.max_streams]Device = [_]Device{.{}} ** audio_model.max_streams;
 /// App threads only, and never held across a call into SDL.
 var devices_mutex: system_io.Mutex = .{};
+/// With `devices_mutex`: a closing record's last reference was dropped.
+var refs_released: system_io.Condition = .{};
 /// Serializes app postmix sets until SDL's device lock has retired the old slot.
 var postmix_mutex: system_io.Mutex = .{};
 
@@ -107,36 +114,50 @@ fn matches(device: *const Device, id: ?sdl.SDL_AudioDeviceID, device_stream: ?*s
     return device.id != 0 and (id == null or device.id == id.? or (device_stream != null and device.device_stream == device_stream));
 }
 
-/// The matching devices with a virtual device. Callers take each device's
-/// lock, or join its thread, after the table lock is dropped: the app's
-/// stream callback runs under the device lock and may call a wrapper.
-fn virtualDevices(id: ?sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream) [devices.len]?*Device {
-    var found: [devices.len]?*Device = @splat(null);
+/// The record at `index` with a reference taken, if it is open, has a
+/// virtual device and matches; `drop` it when done. Callers take the
+/// device's lock, or join its thread, after the table lock is dropped: the
+/// app's stream callback runs under the device lock and may call a wrapper.
+/// Hold one reference at a time, and never call into the app while holding
+/// one: a callback that closes the device would wait on it forever.
+fn acquireVirtual(index: usize, id: ?sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream) ?*Device {
     devices_mutex.lock();
     defer devices_mutex.unlock();
-    for (&devices, &found) |*device, *slot| {
-        if (device.virtual != null and matches(device, id, device_stream)) slot.* = device;
-    }
-    return found;
+    const device = &devices[index];
+    if (device.state != .open or device.virtual == null or !matches(device, id, device_stream)) return null;
+    device.refs += 1;
+    return device;
+}
+
+fn drop(device: *Device) void {
+    devices_mutex.lock();
+    defer devices_mutex.unlock();
+    device.refs -= 1;
+    if (device.refs == 0 and device.state == .closing) refs_released.broadcast();
 }
 
 fn findVirtual(id: sdl.SDL_AudioDeviceID) ?*Device {
     if (id == 0) return null;
-    for (virtualDevices(id, null)) |device| if (device) |found| return found;
+    for (0..devices.len) |index| if (acquireVirtual(index, id, null)) |found| return found;
     return null;
 }
 
 /// Stops the matching virtual devices before SDL closes them or destroys
 /// their streams.
 fn stopVirtual(id: ?sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream) void {
-    for (virtualDevices(id, device_stream)) |device| if (device) |found| found.virtual.?.stop();
+    for (0..devices.len) |slot| {
+        const device = acquireVirtual(slot, id, device_stream) orelse continue;
+        defer drop(device);
+        device.virtual.?.stop();
+    }
 }
 
 /// Takes `stream` off every virtual device before the app unbinds or
 /// destroys it. A device stream stays: only closing its device unbinds it.
 fn forget(stream: *sdl.SDL_AudioStream) void {
-    for (virtualDevices(null, null)) |found| {
-        const device = found orelse continue;
+    for (0..devices.len) |slot| {
+        const device = acquireVirtual(slot, null, null) orelse continue;
+        defer drop(device);
         if (device.device_stream == stream) continue;
         const virtual = &device.virtual.?;
         virtual.lock.lock();
@@ -173,6 +194,7 @@ fn attach(id: sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream) void 
     // Our postmix also keeps SDL off its single-stream fast path, so every
     // bound stream outputs F32 at the device's channels and rate.
     if (virtual) startVirtual(device, @intCast(@max(sample_frames, 1)));
+    publish(device);
     log.info("opened id={d} mode={s} freq={d} channels={d} sequence={d} virtual={}", .{
         id, if (device_stream != null) "devstream" else "device", spec.freq, spec.channels, device.stream.sequence, device.virtual != null,
     });
@@ -209,6 +231,13 @@ fn resumeReal(device: *Device) void {
     if (device.device_stream == null) _ = real_sdl.SDL_ResumeAudioDevice(device.id);
 }
 
+/// Hands the attached record to lookups.
+fn publish(device: *Device) void {
+    devices_mutex.lock();
+    defer devices_mutex.unlock();
+    device.state = .open;
+}
+
 fn reserve(id: sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream, spec: *const sdl.SDL_AudioSpec) ?*Device {
     devices_mutex.lock();
     defer devices_mutex.unlock();
@@ -227,11 +256,21 @@ fn reserve(id: sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream, spec
 
 /// Closes the model stream of the device `id`, or of the one opened with
 /// `device_stream`, once SDL can no longer run its postmix.
+///
+/// Refuses new references, then waits, without the table lock, for the
+/// wrappers still using the record. They hold a reference only around
+/// adapter code that never calls into the app, so the wait is short and
+/// never on a reference this thread holds. The postmix and render paths
+/// take no references and never release: an audio thread waits here only
+/// when the app's own callback closes a device, a call that already blocks
+/// on stopping that device's thread.
 fn release(id: sdl.SDL_AudioDeviceID, device_stream: ?*sdl.SDL_AudioStream) void {
     devices_mutex.lock();
     defer devices_mutex.unlock();
     for (&devices) |*device| {
-        if (!matches(device, id, device_stream)) continue;
+        if (device.state == .closing or !matches(device, id, device_stream)) continue;
+        device.state = .closing;
+        while (device.refs > 0) refs_released.wait(&devices_mutex);
         if (device.virtual != null) std.heap.c_allocator.free(device.scratch);
         device.model.closeStream(device.stream.id);
         log.info("closed id={d} sequence={d}", .{ device.id, device.stream.sequence });
@@ -280,7 +319,9 @@ pub export fn ks_SDL_SetAudioPostmixCallback(devid: sdl.SDL_AudioDeviceID, callb
         devices_mutex.lock();
         defer devices_mutex.unlock();
         const device = findLocked(devid) orelse break :hooked null;
+        if (device.state != .open) break :hooked null;
         device.setApp(.{ .callback = callback, .userdata = userdata });
+        device.refs += 1;
         break :hooked device;
     } orelse return real_sdl.SDL_SetAudioPostmixCallback(devid, callback, userdata);
     // Reinstalling takes SDL's device lock, so once it returns no postmix
@@ -291,6 +332,10 @@ pub export fn ks_SDL_SetAudioPostmixCallback(devid: sdl.SDL_AudioDeviceID, callb
         virtual.lock.lock();
         virtual.lock.unlock();
     }
+    // SDL's device lock runs the app's postmix, so drop the reference first.
+    // A record released since only has its slot reused once SDL has closed
+    // `devid`, and SDL then refuses the call.
+    drop(device);
     return real_sdl.SDL_SetAudioPostmixCallback(devid, postmix, device);
 }
 
@@ -310,17 +355,23 @@ pub export fn ks_SDL_DestroyAudioStream(stream: ?*sdl.SDL_AudioStream) callconv(
 }
 
 pub export fn ks_SDL_PauseAudioDevice(devid: sdl.SDL_AudioDeviceID) callconv(.c) sdl.SDL_bool {
-    (findVirtual(devid) orelse return real_sdl.SDL_PauseAudioDevice(devid)).virtual.?.pause(true);
+    const device = findVirtual(devid) orelse return real_sdl.SDL_PauseAudioDevice(devid);
+    defer drop(device);
+    device.virtual.?.pause(true);
     return true;
 }
 
 pub export fn ks_SDL_ResumeAudioDevice(devid: sdl.SDL_AudioDeviceID) callconv(.c) sdl.SDL_bool {
-    (findVirtual(devid) orelse return real_sdl.SDL_ResumeAudioDevice(devid)).virtual.?.pause(false);
+    const device = findVirtual(devid) orelse return real_sdl.SDL_ResumeAudioDevice(devid);
+    defer drop(device);
+    device.virtual.?.pause(false);
     return true;
 }
 
 pub export fn ks_SDL_AudioDevicePaused(devid: sdl.SDL_AudioDeviceID) callconv(.c) sdl.SDL_bool {
-    return (findVirtual(devid) orelse return real_sdl.SDL_AudioDevicePaused(devid)).virtual.?.paused.load(.acquire);
+    const device = findVirtual(devid) orelse return real_sdl.SDL_AudioDevicePaused(devid);
+    defer drop(device);
+    return device.virtual.?.paused.load(.acquire);
 }
 
 // SDL's own stream-device calls reach the device ones without the wrappers.
@@ -342,6 +393,7 @@ pub export fn ks_SDL_AudioStreamDevicePaused(stream: ?*sdl.SDL_AudioStream) call
 
 pub export fn ks_SDL_BindAudioStreams(devid: sdl.SDL_AudioDeviceID, streams: ?[*]const ?*sdl.SDL_AudioStream, num_streams: c_int) callconv(.c) sdl.SDL_bool {
     const device = findVirtual(devid) orelse return real_sdl.SDL_BindAudioStreams(devid, streams, num_streams);
+    defer drop(device);
     const virtual = &device.virtual.?;
     virtual.lock.lock();
     defer virtual.lock.unlock();
@@ -473,4 +525,102 @@ test "the virtual device mixes its bound SDL streams on its own deadlines" {
     try testing.expectEqual(@as(u64, 5_000 + 2 * std.time.ns_per_s / 48000), tap.time_ns);
     try testing.expect(!tap.discontinuity);
     try testing.expectEqual(@as(usize, 2), app.calls);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+const sdl_audio_device_default_playback: sdl.SDL_AudioDeviceID = 0xFFFFFFFF;
+/// Far above the IDs SDL hands out, so SDL refuses them cleanly.
+const fake_device_base: sdl.SDL_AudioDeviceID = 0x7FFF0000;
+
+/// A virtual device record under an ID SDL never issued, with its thread
+/// not started: the wrappers that find it call SDL only with that ID.
+fn openFake(id: sdl.SDL_AudioDeviceID) !void {
+    const spec: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = 48000 };
+    const device = reserve(id, null, &spec) orelse return error.NoFreeRecord;
+    device.scratch = try std.heap.c_allocator.alloc(f32, 8);
+    device.virtual = .{ .clock = device.model.clock, .rate = 48000, .samples = 2, .buffer = std.mem.sliceAsBytes(device.scratch[0..4]), .context = device, .render = render };
+    publish(device);
+}
+
+/// Opens and closes devices until told to stop: real virtual devices, which
+/// `forget` visits, and fake ones, whose IDs it publishes for the other
+/// wrappers. SDL itself is not safe against a call naming a device another
+/// thread is closing, so only fake IDs are shared.
+const Churn = struct {
+    spec: sdl.SDL_AudioSpec,
+    current: std.atomic.Value(sdl.SDL_AudioDeviceID) = .init(fake_device_base),
+    closed: std.atomic.Value(usize) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Churn) void {
+        self.churn() catch {
+            self.failed.store(true, .release);
+            self.done.store(true, .release);
+        };
+    }
+
+    fn churn(self: *Churn) !void {
+        var fake = fake_device_base;
+        while (!self.done.load(.acquire)) {
+            const id = ks_SDL_OpenAudioDevice(sdl_audio_device_default_playback, &self.spec);
+            try testing.expect(id != 0);
+            fake += 4;
+            try openFake(fake);
+            self.current.store(fake, .release);
+            ks_SDL_CloseAudioDevice(id);
+            ks_SDL_CloseAudioDevice(fake);
+            _ = self.closed.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+test "the wrappers never use a device record a concurrent close released" {
+    _ = setenv("KATZENSTEG_AUDIO_DEVICE", "virtual", 1);
+    _ = sdl.SDL_SetHint("SDL_AUDIO_DRIVER", "dummy");
+    if (!sdl.SDL_InitSubSystem(sdl.SDL_INIT_AUDIO)) return error.SkipZigTest;
+    defer {
+        noteAudioQuitting();
+        sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
+        noteAudioQuit();
+    }
+    try testing.expectEqual(audio_model.Pacing.virtual_device, audio_process.model().pacing);
+
+    const spec: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = 48000 };
+    // This thread's own device stays open, so its binds succeed.
+    const own = ks_SDL_OpenAudioDevice(sdl_audio_device_default_playback, &spec);
+    try testing.expect(own != 0);
+    drop(findVirtual(own) orelse return error.TestExpectedVirtualDevice);
+
+    var churn: Churn = .{ .spec = spec };
+    const thread = try std.Thread.spawn(.{}, Churn.run, .{&churn});
+    var iterations: usize = 0;
+    // Run until the other thread has closed enough devices under us.
+    while (!churn.done.load(.acquire) and (churn.closed.load(.monotonic) < 1000 or iterations < 2000)) : (iterations += 1) {
+        const streams: [2]*sdl.SDL_AudioStream = .{ sdl.SDL_CreateAudioStream(&spec, &spec).?, sdl.SDL_CreateAudioStream(&spec, &spec).? };
+        try testing.expect(ks_SDL_BindAudioStreams(own, &streams, 2));
+        // The fake device may close at any point in each of these. The bind
+        // runs the whole virtual path, then SDL refuses the unknown ID.
+        const fake = churn.current.load(.acquire);
+        try testing.expect(!ks_SDL_BindAudioStream(fake, streams[0]));
+        _ = ks_SDL_PauseAudioDevice(fake);
+        _ = ks_SDL_ResumeAudioDevice(fake);
+        _ = ks_SDL_AudioDevicePaused(fake);
+        // Each of these visits every virtual device, the closing ones too.
+        ks_SDL_UnbindAudioStream(streams[0]);
+        for (streams) |stream| ks_SDL_DestroyAudioStream(stream);
+    }
+    churn.done.store(true, .release);
+    thread.join();
+    try testing.expect(!churn.failed.load(.acquire));
+    ks_SDL_CloseAudioDevice(own);
+
+    // Every record was released, with no reference left behind.
+    devices_mutex.lock();
+    defer devices_mutex.unlock();
+    for (&devices) |*device| {
+        try testing.expectEqual(@as(sdl.SDL_AudioDeviceID, 0), device.id);
+        try testing.expectEqual(@as(u32, 0), device.refs);
+    }
 }
