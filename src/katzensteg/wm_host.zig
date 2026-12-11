@@ -1351,7 +1351,7 @@ fn retireFinishedSessions(io: std.Io, allocator: std.mem.Allocator, sessions: []
 }
 
 fn deleteSessionGraphics(writer: anytype, index: usize) !void {
-    const range = idRangesForSession(index).image;
+    const range = (try idRangesForSession(index)).image;
     // Kitty's range deletion removes both placements and image storage.
     // Only this slot's assigned IDs are deleted, after its last batch.
     try writer.print("\x1b_Ga=d,d=R,x={d},y={d},q=2;\x1b\\", .{ range.start, range.end });
@@ -1429,7 +1429,7 @@ fn attachProducerSession(allocator: std.mem.Allocator, tty_file: system_io.fs.Fi
         .upload = upload,
     };
     if (channel.controlFile() == null) return error.ControlChannelClosed;
-    const ranges = idRangesForSession(session_index);
+    const ranges = try idRangesForSession(session_index);
     const session_rect = session.focusedContent().toPresentationRectCells();
     if (presentation == .placeholder) session.placeholder_image_id = ranges.image.start;
     const placeholder = placeholderTarget(&session, terminal);
@@ -2313,12 +2313,36 @@ const SessionIdRanges = struct {
     placement: render_batch_protocol.IdRange,
 };
 
-fn idRangesForSession(index: usize) SessionIdRanges {
-    const base: u32 = 100000 + @as(u32, @intCast(index)) * 200000;
+/// Each session owns 100000 image IDs followed by 100000 placement IDs.
+/// Indices whose ranges do not fit in u32 are rejected rather than wrapped.
+fn idRangesForSession(index: usize) error{SessionIdRangeOverflow}!SessionIdRanges {
+    const slot = std.math.cast(u32, index) orelse return error.SessionIdRangeOverflow;
+    const offset = std.math.mul(u32, slot, 200000) catch return error.SessionIdRangeOverflow;
+    const base = std.math.add(u32, 100000, offset) catch return error.SessionIdRangeOverflow;
+    const last = std.math.add(u32, base, 199999) catch return error.SessionIdRangeOverflow;
     return .{
         .image = .{ .start = base, .end = base + 99999 },
-        .placement = .{ .start = base + 100000, .end = base + 199999 },
+        .placement = .{ .start = base + 100000, .end = last },
     };
+}
+
+test "session id ranges are checked at the representable boundary" {
+    try std.testing.expectEqual(SessionIdRanges{
+        .image = .{ .start = 100000, .end = 199999 },
+        .placement = .{ .start = 200000, .end = 299999 },
+    }, try idRangesForSession(0));
+    try std.testing.expectEqual(SessionIdRanges{
+        .image = .{ .start = 300000, .end = 399999 },
+        .placement = .{ .start = 400000, .end = 499999 },
+    }, try idRangesForSession(1));
+    // 100000 + 21473 * 200000 + 199999 = 4294899999, the last range that fits.
+    try std.testing.expectEqual(SessionIdRanges{
+        .image = .{ .start = 4294700000, .end = 4294799999 },
+        .placement = .{ .start = 4294800000, .end = 4294899999 },
+    }, try idRangesForSession(21473));
+    try std.testing.expectError(error.SessionIdRangeOverflow, idRangesForSession(21474));
+    try std.testing.expectError(error.SessionIdRangeOverflow, idRangesForSession(std.math.maxInt(u32)));
+    try std.testing.expectError(error.SessionIdRangeOverflow, idRangesForSession(std.math.maxInt(usize)));
 }
 
 fn zBaseForSlot(slot: usize, mode: cover.Mode) i32 {
@@ -2896,8 +2920,8 @@ fn paintSessionContent(writer: anytype, terminal: TerminalSize, sessions: []cons
             .z_base = zBaseForSlot(slot, .band),
             .higher = higher[0..count],
         };
-        const range = idRangesForSession(session_index).image;
-        if (!try content.images.paint(&graphics.writer, range.start, range.end, geometry)) return;
+        const ranges = try idRangesForSession(session_index);
+        if (!try content.images.paint(&graphics.writer, ranges.image, ranges.placement, geometry)) return;
         for (content.images.placements.items) |placement| {
             if (image_module.plan(placement, geometry)) |planned| try image_areas.append(events.allocator, .{
                 .rect = .{ .row = @intCast(planned.row), .col = @intCast(planned.col), .rows = planned.rows, .cols = planned.cols },

@@ -3,6 +3,7 @@
 const std = @import("std");
 const cells = @import("session_cells.zig");
 const kitty = @import("termscene").kitty;
+const IdRange = @import("../render_batch_protocol.zig").IdRange;
 
 pub const Resource = struct {
     id: u32,
@@ -93,6 +94,7 @@ pub const State = struct {
         self.placements = next_placements;
     }
     pub fn allocate(self: *State, start: u32, end: u32) !void {
+        if (start > end) return error.InvalidIdRange;
         for (self.images.items) |*image| {
             if (image.outer != null) continue;
             var id = start;
@@ -107,7 +109,8 @@ pub const State = struct {
             image.outer = id;
         }
     }
-    pub fn paint(self: *State, out: *std.Io.Writer, start: u32, end: u32, options: Geometry) !bool {
+    pub fn paint(self: *State, out: *std.Io.Writer, image_ids: IdRange, placement_ids: IdRange, options: Geometry) !bool {
+        if (placement_ids.start > placement_ids.end) return error.InvalidIdRange;
         var count: usize = 0;
         var bytes: usize = 0;
         for (self.images.items) |image| if (!image.uploaded) {
@@ -123,7 +126,7 @@ pub const State = struct {
         };
         defer self.uploads.endReservation();
         self.pending = false;
-        try self.allocate(start, end);
+        try self.allocate(image_ids.start, image_ids.end);
         for (self.deleted.items) |id| try kitty.protocol.writeDeleteImageWithQuiet(out, .suppress_fail, .free_data, id);
         self.deleted.clearRetainingCapacity();
         for (self.images.items) |*image| {
@@ -153,7 +156,8 @@ pub const State = struct {
             fragments.deinit(self.allocator);
             fragments = next;
         }
-        var placement_id: u32 = end;
+        // u64 so the cursor can step past a range ending at maxInt(u32).
+        var next_placement: u64 = placement_ids.start;
         for (self.placements.items, 0..) |placement, i| {
             const index = self.find(placement.image) orelse continue;
             var rank: i32 = 0;
@@ -165,8 +169,9 @@ pub const State = struct {
                 var clipped = options;
                 clipped.clip = fragment;
                 const planned = plan(placement, clipped) orelse continue;
-                if (placement_id == end + 100000) return error.PlacementRangeExhausted;
-                placement_id += 1;
+                if (next_placement > placement_ids.end) return error.PlacementRangeExhausted;
+                const placement_id: u32 = @intCast(next_placement);
+                next_placement += 1;
                 try out.print("\x1b[{d};{d}H\x1b_Ga=p,C=1,i={d},p={d},c={d},r={d},x={d},y={d},w={d},h={d},X={d},Y={d},z={d},q=2;\x1b\\", .{
                     planned.row + 1,       planned.col + 1,       self.images.items[index].outer.?, placement_id,
                     planned.cols,          planned.rows,          planned.source_x,                 planned.source_y,
@@ -289,6 +294,9 @@ test "owned IDs survive generations and resources delete before reuse" {
     try std.testing.expectError(error.ImageRangeExhausted, state.allocate(100000, 100000));
 }
 
+const test_image_ids = IdRange{ .start = 100000, .end = 199999 };
+const test_placement_ids = IdRange{ .start = 200000, .end = 299999 };
+
 fn samplePlacement() Placement {
     return .{ .image = 7, .col = 0, .row = 0, .cols = 4, .rows = 2, .z = -1, .source_x = 0, .source_y = 0, .source_width = 80, .source_height = 80, .pixel_width = 40, .pixel_height = 40 };
 }
@@ -355,24 +363,47 @@ test "graphics bytes upload shared memory place ordered images and delete" {
     var upper = p;
     upper.z = 100;
     try state.replace(&.{resource}, &.{ upper, p });
-    try std.testing.expect(try state.paint(&out.writer, 100000, 199999, geometry()));
+    try std.testing.expect(try state.paint(&out.writer, test_image_ids, test_placement_ids, geometry()));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "a=t,t=s,f=32,s=1,v=1,i=100000,S=4,q=2;") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[4;3H\x1b_Ga=p,C=1,i=100000,p=200000,c=4,r=2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "z=-1610612735") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "z=-1610612736") != null);
     // A non-image update does not resend the same generation.
     out.clearRetainingCapacity();
-    try std.testing.expect(try state.paint(&out.writer, 100000, 199999, geometry()));
+    try std.testing.expect(try state.paint(&out.writer, test_image_ids, test_placement_ids, geometry()));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "a=t") == null);
     try state.replace(&.{}, &.{});
     out.clearRetainingCapacity();
-    try std.testing.expect(try state.paint(&out.writer, 100000, 199999, geometry()));
+    try std.testing.expect(try state.paint(&out.writer, test_image_ids, test_placement_ids, geometry()));
     try std.testing.expectEqualStrings("\x1b_Gq=2,a=d,d=I,i=100000;\x1b\\", out.written());
     p.offset_x = 3;
     p.offset_y = 2;
     const offset = plan(p, geometry()).?;
     try std.testing.expectEqual(@as(u32, 3), offset.offset_x);
     try std.testing.expectEqual(@as(u32, 2), offset.offset_y);
+}
+
+// #140: placement IDs come from the validated placement range, up to and
+// including maxInt(u32), and exhaustion is an explicit error, not overflow.
+test "placement ids honour range bounds up to the representable maximum" {
+    if (!@import("platform").shm.supported) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const max = std.math.maxInt(u32);
+    var state = State.init(a);
+    defer state.deinit();
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    const resource = Resource{ .id = 7, .generation = 1, .width = 1, .height = 1, .pixels = &.{ 12, 34, 56, 255 } };
+    try state.replace(&.{resource}, &.{samplePlacement()});
+    try std.testing.expect(try state.paint(&out.writer, .{ .start = max, .end = max }, .{ .start = max, .end = max }, geometry()));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "i=4294967295,p=4294967295,") != null);
+    var upper = samplePlacement();
+    upper.z = 100;
+    try state.replace(&.{resource}, &.{ samplePlacement(), upper });
+    try std.testing.expectError(error.PlacementRangeExhausted, state.paint(&out.writer, .{ .start = max, .end = max }, .{ .start = max, .end = max }, geometry()));
+    try std.testing.expectError(error.PlacementRangeExhausted, state.paint(&out.writer, test_image_ids, .{ .start = 200000, .end = 200000 }, geometry()));
+    try std.testing.expectError(error.InvalidIdRange, state.paint(&out.writer, test_image_ids, .{ .start = 1, .end = 0 }, geometry()));
+    try std.testing.expectError(error.InvalidIdRange, state.allocate(1, 0));
 }
 
 // Occlusion subtraction conserves visible area, never emits overlapping pieces,
@@ -410,12 +441,12 @@ test "shared memory pressure defers the batch until consumption" {
     try state.replace(&.{resource}, &.{samplePlacement()});
     var out = std.Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try std.testing.expect(!try state.paint(&out.writer, 100000, 199999, geometry()));
+    try std.testing.expect(!try state.paint(&out.writer, test_image_ids, test_placement_ids, geometry()));
     try std.testing.expect(state.pending);
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expect(!state.images.items[0].uploaded);
     state.uploads.objects.items[0].unlink();
-    try std.testing.expect(try state.paint(&out.writer, 100000, 199999, geometry()));
+    try std.testing.expect(try state.paint(&out.writer, test_image_ids, test_placement_ids, geometry()));
     try std.testing.expect(!state.pending);
     try std.testing.expect(state.images.items[0].uploaded);
 }
