@@ -1,4 +1,4 @@
-//! Desktop covering policy and the startup OSC 11 query. No process-global state.
+//! Desktop covering policy and the startup OSC 10/11 default-colour query. No process-global state.
 const std = @import("std");
 const platform = @import("platform");
 
@@ -32,7 +32,7 @@ pub fn writeBackground(writer: anytype, color: Color) !void {
 /// Accept X11 rgb replies (one to four hex digits/channel) with BEL or ST.
 /// Partial and malformed replies cannot enable band mode.
 pub fn parseBackground(bytes: []const u8) ?Color {
-    return parseColor(bytes, "\x1b]11;rgb:");
+    return parseColor(bytes, background_marker);
 }
 
 pub fn parseColor(bytes: []const u8, marker: []const u8) ?Color {
@@ -71,33 +71,48 @@ pub fn parseColor(bytes: []const u8, marker: []const u8) ?Color {
     return null;
 }
 
+pub const DefaultColors = struct {
+    foreground: ?Color = null,
+    background: ?Color = null,
+};
+
+pub const DefaultColorQuery = struct {
+    foreground: bool = false,
+    background: bool = false,
+};
+
+const foreground_query = "\x1b]10;?\x1b\\";
+const background_query = "\x1b]11;?\x1b\\";
+const foreground_marker = "\x1b]10;rgb:";
+const background_marker = "\x1b]11;rgb:";
+
 /// Before input capture, like the graphics probes: unrelated input is discarded.
-/// A bounded read handles replies split across terminal reads.
-pub fn queryBackground(tty: platform.terminal.Tty, timeout_ms: i64) ?Color {
-    return queryColor(tty, timeout_ms, "\x1b]11;?\x1b\\", "\x1b]11;rgb:");
-}
-
-pub fn queryForeground(tty: platform.terminal.Tty, timeout_ms: i64) ?Color {
-    return queryColor(tty, timeout_ms, "\x1b]10;?\x1b\\", "\x1b]10;rgb:");
-}
-
-fn queryColor(tty: platform.terminal.Tty, timeout_ms: i64, query: []const u8, marker: []const u8) ?Color {
+/// Requested OSC 10/11 queries are written together and both replies share one
+/// bounded deadline. Replies are matched by OSC number in either order; a
+/// colour the terminal does not answer stays null. A bounded read handles
+/// replies split across terminal reads.
+pub fn queryDefaultColors(tty: platform.terminal.Tty, timeout_ms: i64, want: DefaultColorQuery) DefaultColors {
+    var result: DefaultColors = .{};
+    if (!want.foreground and !want.background) return result;
     var output = tty.output.writerStreaming(&.{});
-    output.interface.writeAll(query) catch return null;
-    output.interface.flush() catch return null;
+    if (want.foreground) output.interface.writeAll(foreground_query) catch return result;
+    if (want.background) output.interface.writeAll(background_query) catch return result;
+    output.interface.flush() catch return result;
     var replies: [512]u8 = undefined;
     var len: usize = 0;
     const deadline = platform.time.milliTimestamp() + timeout_ms;
     while (platform.time.milliTimestamp() < deadline and len < replies.len) {
         const n = tty.input.read(replies[len..]) catch |err| switch (err) {
             error.WouldBlock => 0,
-            else => return null,
+            else => return result,
         };
         len += n;
-        if (parseColor(replies[0..len], marker)) |color| return color;
+        if (want.foreground and result.foreground == null) result.foreground = parseColor(replies[0..len], foreground_marker);
+        if (want.background and result.background == null) result.background = parseColor(replies[0..len], background_marker);
+        if ((!want.foreground or result.foreground != null) and (!want.background or result.background != null)) return result;
         if (n == 0) platform.time.sleep(10 * std.time.ns_per_ms);
     }
-    return null;
+    return result;
 }
 
 test "default background nudge changes only blue by one across all 8-bit values" {
@@ -132,29 +147,130 @@ test "OSC 11 parsing accepts complete replies and rejects partial or invalid col
     }
 }
 
-test "startup query writes OSC 11 once and unanswered or malformed replies fall back" {
-    // #113: query the terminal once; only a valid response enables band mode.
-    // Real nonblocking pipes stand in for the terminal's input/output boundary.
-    for ([_][]const u8{ "", "\x1b]11;rgb:bad\x07", "\x1b]11;rgb:12/34/ff\x07" }) |reply| {
+/// Real nonblocking pipes stand in for the terminal's input/output boundary.
+const PipeTerminal = struct {
+    input: platform.fs.File,
+    response: platform.fs.File,
+    output: platform.fs.File,
+    request: platform.fs.File,
+
+    fn open() !PipeTerminal {
         const input_pipe = try platform.posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
         const output_pipe = try platform.posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        const input = platform.fs.File{ .io = std.testing.io, .handle = input_pipe[0] };
-        defer input.close();
-        const response = platform.fs.File{ .io = std.testing.io, .handle = input_pipe[1] };
-        defer response.close();
-        const output = platform.fs.File{ .io = std.testing.io, .handle = output_pipe[1] };
-        defer output.close();
-        const request = platform.fs.File{ .io = std.testing.io, .handle = output_pipe[0] };
-        defer request.close();
-        var writer = response.writerStreaming(&.{});
-        try writer.interface.writeAll(reply);
-        try writer.interface.flush();
-        const background = queryBackground(.{ .input = input, .output = output }, 20);
-        try std.testing.expectEqual(if (std.mem.eql(u8, reply, "\x1b]11;rgb:12/34/ff\x07")) Mode.band else Mode.split, Policy.choose(false, background).mode);
-        var bytes: [64]u8 = undefined;
-        try std.testing.expectEqualStrings("\x1b]11;?\x1b\\", bytes[0..try request.read(&bytes)]);
-        try std.testing.expectError(error.WouldBlock, request.read(&bytes));
+        return .{
+            .input = .{ .io = std.testing.io, .handle = input_pipe[0] },
+            .response = .{ .io = std.testing.io, .handle = input_pipe[1] },
+            .output = .{ .io = std.testing.io, .handle = output_pipe[1] },
+            .request = .{ .io = std.testing.io, .handle = output_pipe[0] },
+        };
     }
+
+    fn close(self: PipeTerminal) void {
+        self.input.close();
+        self.response.close();
+        self.output.close();
+        self.request.close();
+    }
+
+    fn reply(self: PipeTerminal, bytes: []const u8) !void {
+        var writer = self.response.writerStreaming(&.{});
+        try writer.interface.writeAll(bytes);
+        try writer.interface.flush();
+    }
+
+    fn tty(self: PipeTerminal) platform.terminal.Tty {
+        return .{ .input = self.input, .output = self.output };
+    }
+
+    /// The queries must be written exactly once, together, before any read.
+    fn expectRequest(self: PipeTerminal, expected: []const u8) !void {
+        var bytes: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(expected, bytes[0..try self.request.read(&bytes)]);
+        try std.testing.expectError(error.WouldBlock, self.request.read(&bytes));
+    }
+};
+
+test "startup query writes OSC 11 once and unanswered or malformed replies fall back" {
+    // #113: query the terminal once; only a valid response enables band mode.
+    for ([_][]const u8{ "", "\x1b]11;rgb:bad\x07", "\x1b]11;rgb:12/34/ff\x07" }) |reply| {
+        const terminal = try PipeTerminal.open();
+        defer terminal.close();
+        try terminal.reply(reply);
+        const colors = queryDefaultColors(terminal.tty(), 20, .{ .background = true });
+        try std.testing.expectEqual(@as(?Color, null), colors.foreground);
+        try std.testing.expectEqual(if (std.mem.eql(u8, reply, "\x1b]11;rgb:12/34/ff\x07")) Mode.band else Mode.split, Policy.choose(false, colors.background).mode);
+        try terminal.expectRequest(background_query);
+    }
+}
+
+// #133: OSC 10 and OSC 11 go out together and share one deadline. Replies are
+// matched by OSC number in either order, and each colour may be absent
+// independently of the other.
+test "default colour query issues OSC 10 and 11 together and matches replies in either order" {
+    const fg = "\x1b]10;rgb:0101/0202/0303\x1b\\";
+    const bg = "\x1b]11;rgb:fe/fd/fc\x07";
+    const fg_color: ?Color = .{ 1, 2, 3 };
+    const bg_color: ?Color = .{ 254, 253, 252 };
+    const Case = struct { reply: []const u8, foreground: ?Color, background: ?Color };
+    for ([_]Case{
+        .{ .reply = fg ++ bg, .foreground = fg_color, .background = bg_color },
+        .{ .reply = bg ++ fg, .foreground = fg_color, .background = bg_color },
+        .{ .reply = "noise" ++ bg ++ "noise" ++ fg, .foreground = fg_color, .background = bg_color },
+        .{ .reply = fg, .foreground = fg_color, .background = null },
+        .{ .reply = bg, .foreground = null, .background = bg_color },
+        .{ .reply = "", .foreground = null, .background = null },
+        .{ .reply = "\x1b]10;rgb:bad\x07" ++ bg, .foreground = null, .background = bg_color },
+    }) |case| {
+        const terminal = try PipeTerminal.open();
+        defer terminal.close();
+        try terminal.reply(case.reply);
+        const colors = queryDefaultColors(terminal.tty(), 20, .{ .foreground = true, .background = true });
+        try std.testing.expectEqualDeep(case.foreground, colors.foreground);
+        try std.testing.expectEqualDeep(case.background, colors.background);
+        try terminal.expectRequest(foreground_query ++ background_query);
+    }
+}
+
+test "default colour query ignores colours it did not ask for and writes nothing when nothing is wanted" {
+    const both = "\x1b]10;rgb:01/02/03\x07\x1b]11;rgb:04/05/06\x07";
+    {
+        const terminal = try PipeTerminal.open();
+        defer terminal.close();
+        try terminal.reply(both);
+        const colors = queryDefaultColors(terminal.tty(), 20, .{ .foreground = true });
+        try std.testing.expectEqualDeep(@as(?Color, .{ 1, 2, 3 }), colors.foreground);
+        try std.testing.expectEqual(@as(?Color, null), colors.background);
+        try terminal.expectRequest(foreground_query);
+    }
+    {
+        const terminal = try PipeTerminal.open();
+        defer terminal.close();
+        const colors = queryDefaultColors(terminal.tty(), 20, .{});
+        try std.testing.expectEqual(@as(?Color, null), colors.foreground);
+        try std.testing.expectEqual(@as(?Color, null), colors.background);
+        var bytes: [8]u8 = undefined;
+        try std.testing.expectError(error.WouldBlock, terminal.request.read(&bytes));
+    }
+}
+
+test "default colour query reassembles replies fragmented across reads" {
+    // Split inside the OSC 11 reply, after OSC 10 has completed, so the
+    // first read yields one colour and the second read completes the other.
+    const reply = "\x1b]10;rgb:10/20/30\x1b\\\x1b]11;rgb:40/";
+    const rest = "50/60\x1b\\";
+    const terminal = try PipeTerminal.open();
+    defer terminal.close();
+    try terminal.reply(reply);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(t: PipeTerminal) void {
+            platform.time.sleep(30 * std.time.ns_per_ms);
+            t.reply(rest) catch {};
+        }
+    }.run, .{terminal});
+    const colors = queryDefaultColors(terminal.tty(), 2000, .{ .foreground = true, .background = true });
+    thread.join();
+    try std.testing.expectEqualDeep(@as(?Color, .{ 0x10, 0x20, 0x30 }), colors.foreground);
+    try std.testing.expectEqualDeep(@as(?Color, .{ 0x40, 0x50, 0x60 }), colors.background);
 }
 
 // Session creation queries both outer defaults; each reply must be associated
