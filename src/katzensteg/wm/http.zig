@@ -311,7 +311,14 @@ test "HTTP admits session waits and observations concurrently" {
         try clients.append(std.testing.allocator, client);
         try system_io.posix.connect(fd, &address.any, address.getOsSockLen());
         try client.writeAll("POST /v1/test HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
-        try server.poll(0, &context);
+        // connect returns on SYN-ACK; the server can accept only after the
+        // final ACK, so one poll may run before the connection is queued.
+        var attempts: usize = 0;
+        while (true) : (attempts += 1) {
+            try server.poll(0, &context);
+            if (server.count != i or attempts == 1000) break;
+            system_io.time.sleep(std.time.ns_per_ms);
+        }
         try std.testing.expectEqual(i + 1, server.count);
     }
 }
