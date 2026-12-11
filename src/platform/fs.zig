@@ -227,9 +227,15 @@ pub const CreateFlags = struct {
         return .{ .read = self.read, .truncate = self.truncate, .exclusive = self.exclusive, .permissions = permissions };
     }
 };
-/// Directory for runtime diagnostics: `/tmp` on POSIX, and the user's
-/// temporary directory (`TEMP`, then `TMP`) on Windows.
+/// Directory for runtime diagnostics: `KATZENSTEG_LOG_DIR` when set, else
+/// `/tmp` on POSIX and the user's temporary directory (`TEMP`, then `TMP`)
+/// on Windows. Tests set `KATZENSTEG_LOG_DIR` so concurrent runs on one host
+/// keep their launcher output and runtime logs apart.
 pub fn logDir() []const u8 {
+    if (std.c.getenv("KATZENSTEG_LOG_DIR")) |value| {
+        const dir = std.mem.span(value);
+        if (dir.len > 0) return dir;
+    }
     if (is_windows) return windowsTempDir();
     return "/tmp";
 }

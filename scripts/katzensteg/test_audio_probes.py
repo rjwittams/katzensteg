@@ -59,6 +59,10 @@ def disk_env(output):
     # always runs this checkout's profiles the same way, then pin the repo.
     env = {key: value for key, value in os.environ.items() if not key.startswith("KATZENSTEG_")}
     env["KATZENSTEG_REPO"] = str(ROOT)
+    # The launcher writes the probe's output, and the preload its log, under
+    # the log directory. Keep them beside the disk file so concurrent runs on
+    # one host cannot read each other's output.
+    env["KATZENSTEG_LOG_DIR"] = str(Path(output).parent)
     env["SDL_AUDIODRIVER"] = "disk"  # SDL2
     env["SDL_AUDIO_DRIVER"] = "disk"  # SDL3
     env["SDL_DISKAUDIOFILE"] = str(output)  # SDL2
