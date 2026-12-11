@@ -67,6 +67,11 @@ positioned/placeholder producer protocol and observation requests. Hosts label i
 as observation-only unless input admission succeeds; moving and resizing its
 panel still work in either case.
 
+A presenter running directly in a terminal owns its command key
+(Ctrl-] by default): it opens command mode, and `q` quits the presenter, whether
+or not input was admitted. The key never reaches the source. Hosted presenters
+leave routing to their host.
+
 This source speaks Jackstay's v3 track handshake on its source socket: it selects
 the offered video track, plus the input track unless observing, then runs generic
 CPU media setup on the same connection. Porthole's session

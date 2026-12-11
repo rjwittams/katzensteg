@@ -188,6 +188,9 @@ pub const Runtime = struct {
     input_parser: ?input_mod.TerminalInputParser = null,
     command_notify_fd: ?command_lifetime.NotifyFd = null,
     command_quit_notified: bool = false,
+    /// A media source's configured command key; it arms only with terminal
+    /// input, and the launcher clears it for hosted destinations.
+    source_command_key: ?u8 = null,
     // Last terminal protocol replies written to the log, so each change is
     // recorded once.
     logged_keyboard_flags: u32 = 0,
@@ -219,6 +222,21 @@ pub const Runtime = struct {
         return initWithInputSupport(false);
     }
 
+    /// Captures the terminal for command mode alone, so a presenter can be
+    /// quit whether or not its source admits input. False when there is no
+    /// command key or no terminal.
+    pub fn enableCommandInput(self: *Runtime) !bool {
+        const key = self.source_command_key orelse return false;
+        const tty = &(self.tty orelse return false);
+        if (self.input_parser == null) self.input_parser = input_mod.InputModel.init(self.allocator);
+        self.input_parser.?.command_key = key;
+        self.frame_builder.direct_text_overlay = true;
+        try tty.enableInputCapture();
+        self.input_enabled = true;
+        self.updateInputTarget();
+        return true;
+    }
+
     pub fn enableSourceInput(self: *Runtime) !void {
         if (self.input_parser == null) self.input_parser = input_mod.InputModel.init(self.allocator);
         if (self.tty) |*tty| {
@@ -233,11 +251,27 @@ pub const Runtime = struct {
         self.refreshSourceInputStatus();
     }
 
+    /// Command input, when armed, outlives source input.
     pub fn disableSourceInput(self: *Runtime) void {
         self.input_supported = false;
-        self.input_enabled = false;
-        if (self.tty) |*tty| tty.disableInputCapture() catch {};
+        const command = if (self.input_parser) |*model| model.command_key != null else false;
+        if (!command) {
+            self.input_enabled = false;
+            if (self.tty) |*tty| tty.disableInputCapture() catch {};
+        }
         self.refreshSourceInputStatus();
+    }
+
+    pub fn discardSourceInput(self: *Runtime) void {
+        self.lockInput("discard_source_input");
+        defer self.input_mutex.unlock();
+        if (self.input_parser) |*model| model.discardLocalInput(false);
+    }
+
+    pub fn commandQuitRequested(self: *Runtime) bool {
+        self.lockInput("command_quit_requested");
+        defer self.input_mutex.unlock();
+        return if (self.input_parser) |*model| model.quit_requested else false;
     }
 
     fn refreshSourceInputStatus(self: *Runtime) void {
@@ -249,6 +283,7 @@ pub const Runtime = struct {
         const allocator = std.heap.c_allocator;
         const logger = Logger.init(allocator);
         var config = config_mod.loadRuntimeConfig(io, allocator);
+        const source_command_key = if (input_supported) null else config.command_key;
         if (!input_supported) {
             config.input_enabled = false;
             config.intercept_mode = .sync_compose;
@@ -280,6 +315,7 @@ pub const Runtime = struct {
             .input_enabled = input_enabled,
             .input_claimed = input_claimed,
             .input_claim_focus = input_claim_focus,
+            .source_command_key = source_command_key,
             .dump_composites = dump_composites,
             .debug_composite = debug_composite,
             .intercept_mode = config.intercept_mode,
