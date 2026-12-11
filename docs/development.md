@@ -255,6 +255,8 @@ POSIX-only cases are skipped.
 ## Logs
 
 Runtime diagnostics go to `/tmp/katzensteg-*` (`%TEMP%\katzensteg-*` on Windows).
+Set `KATZENSTEG_LOG_DIR` to put them, and the launcher's default profile
+output, in another directory; the audio probe tests use a directory per run.
 
 ```sh
 ls /tmp/katzensteg-*.log
