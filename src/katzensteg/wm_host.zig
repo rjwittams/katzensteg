@@ -844,13 +844,19 @@ fn runMultiProfile(io: std.Io, allocator: std.mem.Allocator, producer_exe: []con
     };
     const split_env = system_io.process.getEnvVarOwned(allocator, "KATZENSTEG_WM_SPLIT_IMAGES") catch null;
     defer if (split_env) |value| allocator.free(value);
+    // One bounded probe for both defaults: the covering policy needs the
+    // background, cleat sessions need both, and the policy reuses the reply.
+    const default_colors = cover.queryDefaultColors(tty.terminal(), 250, .{
+        .foreground = cleat_enabled,
+        .background = cleat_enabled or options.presentation == .positioned,
+    });
     const cover_policy = if (options.presentation == .positioned)
-        cover.Policy.choose(split_env != null and !std.mem.eql(u8, split_env.?, "0"), cover.queryBackground(tty.terminal(), 250))
+        cover.Policy.choose(split_env != null and !std.mem.eql(u8, split_env.?, "0"), default_colors.background)
     else
         cover.Policy{};
     logger.writeFmtScoped(.info, .wm, "desktop cover mode={s}", .{@tagName(cover_policy.mode)});
-    const foreground = if (cleat_enabled) cover.queryForeground(tty.terminal(), 250) else null;
-    const background = if (cleat_enabled and cover_policy.background == null) cover.queryBackground(tty.terminal(), 250) else cover_policy.background;
+    const foreground = default_colors.foreground;
+    const background = default_colors.background;
     try tty.enableInputCapture();
     var session_error: ?[]u8 = null;
     defer if (session_error) |message| allocator.free(message);
