@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the pinned optional Jackstay header/shared library for a native build."""
+"""Prepare the optional Jackstay header/shared library for a native build."""
 import argparse
 import json
 from pathlib import Path
@@ -11,11 +11,22 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def prepare(source, prefix, pin):
+def prepare(source, prefix, pin, *, in_tree=False):
+    if in_tree:
+        if not source.is_dir():
+            raise SystemExit(f"Missing in-tree Jackstay source: {source}")
+        git_root = ["git", "rev-parse", "--show-toplevel"]
+        source_root = subprocess.check_output(git_root, cwd=source, text=True).strip()
+        katzensteg_root = subprocess.check_output(git_root, cwd=ROOT, text=True).strip()
+        if not Path(source_root).samefile(katzensteg_root):
+            raise SystemExit("Jackstay source must share Katzensteg's Git work tree")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    if revision != pin["revision"]:
+    if not in_tree and revision != pin["revision"]:
         raise SystemExit(f"Expected Jackstay {pin['revision']}, got {revision}; use a checkout at the pinned revision")
-    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source):
+    status = ["git", "status", "--porcelain", "--untracked-files=no"]
+    if in_tree:
+        status += ["--", "."]
+    if subprocess.check_output(status, cwd=source):
         raise SystemExit("Jackstay source has tracked modifications")
     command = ["cargo", "rustc", "--locked", "--release", "--target-dir", str(source / "target"), "-p", "jackstay", "--lib"]
     if sys.platform == "linux":
@@ -31,18 +42,26 @@ def prepare(source, prefix, pin):
     shutil.copy2(source / "target/release" / library, prefix / "lib" / library)
     if sys.platform == "darwin":
         subprocess.run(["install_name_tool", "-id", "@rpath/libjackstay.dylib", str(prefix / "lib" / library)], check=True)
-    (prefix / "jackstay.json").write_text(json.dumps(pin, indent=2) + "\n")
+    metadata = dict(pin)
+    if in_tree:
+        metadata.pop("repository", None)
+        metadata.update(source="in-tree", revision=revision)
+    (prefix / "jackstay.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", required=True, type=Path)
-    parser.add_argument("--source", type=Path, help="Explicit checkout at the pinned revision; otherwise clone it")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--in-tree", action="store_true", help="Use the sibling in the same Git work tree")
+    sources.add_argument("--source", type=Path, help="Explicit checkout at the pinned revision; otherwise clone it")
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("CPU connectors currently support macOS and Linux")
     pin = json.loads((ROOT / "profiles/jackstay-dependency.json").read_text())
-    if args.source:
+    if args.in_tree:
+        prepare(ROOT.parent / "jackstay", args.prefix.resolve(), pin, in_tree=True)
+    elif args.source:
         prepare(args.source.resolve(), args.prefix.resolve(), pin)
     else:
         with tempfile.TemporaryDirectory(prefix="katzensteg-jackstay-") as tmp:

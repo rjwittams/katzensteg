@@ -318,6 +318,8 @@ zig build -Dcleat=true -Dcleat-prefix=/tmp/ks-cleat
 zig build test -Dcleat=true -Dcleat-prefix=/tmp/ks-cleat
 ```
 
+`--in-tree` uses the clean sibling `cleat/` in the same Git work tree.
+
 Preparation builds the pinned Ghostty VT engine, cleat library, and cleat binary
 from `profiles/cleat-dependency.json`. It requires Git, Cargo/rustup (the pinned
 cleat toolchain), Bash, curl, and tar; the upstream preparation tool downloads

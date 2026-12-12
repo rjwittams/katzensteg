@@ -23,6 +23,7 @@ zig build test -Djackstay=true -Djackstay-prefix="$ks_jackstay_prefix"
 
 The helper clones the pinned revision and runs a locked Cargo release build.
 `--source /path/to/checkout` instead uses a clean checkout at that exact revision.
+`--in-tree` uses the clean sibling `jackstay/` in the same Git work tree.
 The prepared dependency stays in the local cache for subsequent builds and tests.
 The installed package includes the library in `zig-out/lib` and resolves it through
 package-relative paths; it does not search the preparation directory at runtime.
