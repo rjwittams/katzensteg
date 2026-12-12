@@ -19,7 +19,7 @@ def prepare(source, prefix, pin, *, in_tree=False):
         git_root = ["git", "rev-parse", "--show-toplevel"]
         source_root = subprocess.check_output(git_root, cwd=source, text=True).strip()
         katzensteg_root = subprocess.check_output(git_root, cwd=ROOT, text=True).strip()
-        if source_root != katzensteg_root:
+        if not Path(source_root).samefile(katzensteg_root):
             raise SystemExit("Cleat source must share Katzensteg's Git work tree")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     if not in_tree and revision != pin["revision"]:
@@ -56,7 +56,7 @@ def prepare(source, prefix, pin, *, in_tree=False):
         subprocess.run(["install_name_tool", "-id", "@rpath/libcleat.dylib", str(prefix / "lib" / library)], check=True)
     metadata = dict(pin)
     if in_tree:
-        del metadata["repository"]
+        metadata.pop("repository", None)
         metadata.update(source="in-tree", revision=revision)
     (prefix / "cleat.json").write_text(json.dumps(metadata, indent=2) + "\n")
 

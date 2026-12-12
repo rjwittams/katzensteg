@@ -27,7 +27,9 @@ def git(cwd, *args):
 
 class PrepareDependenciesTest(unittest.TestCase):
     def setUp(self):
-        self.tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.tree = Path(workspace.name)
         self.root = self.tree / "katzensteg"
         self.scripts = self.root / "scripts/katzensteg"
         self.scripts.mkdir(parents=True)
@@ -129,6 +131,32 @@ class PrepareDependenciesTest(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(SystemExit, "pinned revision"):
                     self.prepare(name, "--source", str(self.tree / name))
+
+    def test_explicit_source_accepts_clean_pinned_checkout(self):
+        # A clean checkout at the pin installs the original pinned metadata.
+        head = git(self.tree, "rev-parse", "HEAD")
+        pins = {}
+        for name in HEADERS:
+            profile = self.root / f"profiles/{name}-dependency.json"
+            pins[name] = dict(json.loads(profile.read_text()), revision=head)
+            profile.write_text(json.dumps(pins[name]))
+        git(self.tree, "add", "katzensteg/profiles")
+        git(self.tree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--quiet", "-m", "Pin the dependency fixture")
+        checkout = self.tree.parent / f"{self.tree.name}-pinned"
+        self.addCleanup(shutil.rmtree, checkout, ignore_errors=True)
+        git(self.tree, "worktree", "add", "--quiet", "--detach", str(checkout), head)
+        for name in HEADERS:
+            with self.subTest(name=name):
+                self.prepare(name, "--source", str(checkout / name))
+                metadata = json.loads((self.prefix / f"{name}.json").read_text())
+                self.assertEqual(metadata, pins[name])
+
+    def test_jackstay_does_not_enable_ghostty_vt(self):
+        # Jackstay's Cargo command does not request the Cleat-specific feature.
+        commands = self.prepare("jackstay", "--in-tree")
+        self.assertEqual([command[1] for command in commands], ["rustc"])
+        self.assertNotIn("ghostty-vt", commands[0])
 
     def test_source_flags_are_mutually_exclusive(self):
         # The CLI refuses to choose between conflicting source modes.
