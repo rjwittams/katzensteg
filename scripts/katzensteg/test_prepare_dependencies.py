@@ -143,9 +143,9 @@ class PrepareDependenciesTest(unittest.TestCase):
         git(self.tree, "add", "katzensteg/profiles")
         git(self.tree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
             "commit", "--quiet", "-m", "Pin the dependency fixture")
-        checkout = self.tree.parent / f"{self.tree.name}-pinned"
-        self.addCleanup(shutil.rmtree, checkout, ignore_errors=True)
-        git(self.tree, "worktree", "add", "--quiet", "--detach", str(checkout), head)
+        checkout = self.tree / "pinned"
+        git(self.tree, "clone", "--quiet", "--no-checkout", str(self.tree), str(checkout))
+        git(checkout, "checkout", "--quiet", "--detach", head)
         for name in HEADERS:
             with self.subTest(name=name):
                 self.prepare(name, "--source", str(checkout / name))
