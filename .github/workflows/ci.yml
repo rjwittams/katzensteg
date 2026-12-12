@@ -75,6 +75,7 @@ jobs:
           python3 scripts/katzensteg/test_sdl2_audio_model.py
           python3 scripts/katzensteg/test_sdl3_audio_model.py
           python3 scripts/katzensteg/test_bootstrap_external_projects.py
+          python3 scripts/katzensteg/test_prepare_dependencies.py
           python3 scripts/katzensteg/test_dynapi_slots.py
           python3 scripts/katzensteg/test_env_scrub.py
           python3 scripts/katzensteg/test_image_fastpath_portable.py
