@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the pinned optional Cleat header/shared library for a native build."""
+"""Prepare the optional Cleat header/shared library for a native build."""
 import argparse
 import json
 import os
@@ -12,11 +12,22 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def prepare(source, prefix, pin):
+def prepare(source, prefix, pin, *, in_tree=False):
+    if in_tree:
+        if not source.is_dir():
+            raise SystemExit(f"Missing in-tree Cleat source: {source}")
+        git_root = ["git", "rev-parse", "--show-toplevel"]
+        source_root = subprocess.check_output(git_root, cwd=source, text=True).strip()
+        katzensteg_root = subprocess.check_output(git_root, cwd=ROOT, text=True).strip()
+        if source_root != katzensteg_root:
+            raise SystemExit("Cleat source must share Katzensteg's Git work tree")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    if revision != pin["revision"]:
+    if not in_tree and revision != pin["revision"]:
         raise SystemExit(f"Expected Cleat {pin['revision']}, got {revision}; use a checkout at the pinned revision")
-    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=source):
+    status = ["git", "status", "--porcelain", "--untracked-files=no"]
+    if in_tree:
+        status += ["--", "."]
+    if subprocess.check_output(status, cwd=source):
         raise SystemExit("Cleat source has tracked modifications")
     subprocess.run(["bash", "tools/prepare-ghostty-vt.sh"], cwd=source, check=True)
     # Use only the pinned static VT engine. The prepared library/binary must
@@ -26,13 +37,13 @@ def prepare(source, prefix, pin):
     (vt_prefix / "lib").mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / ".tools/ghostty-install/lib/libghostty-vt.a", vt_prefix / "lib/libghostty-vt.a")
     env = dict(os.environ, CLEAT_GHOSTTY_PREFIX=str(vt_prefix))
-    command = ["cargo", "rustc", "--locked", "--release", "--target-dir", str(source / "target"), "-p", "cleat", "--lib"]
+    command = ["cargo", "rustc", "--locked", "--release", "--target-dir", str(source / "target"), "-p", "cleat", "--features", "ghostty-vt", "--lib"]
     if sys.platform == "linux":
         # Without a SONAME Zig records the prepared prefix's absolute library
         # path in DT_NEEDED, bypassing the installed package's relative rpath.
         command += ["--", "-C", "link-arg=-Wl,-soname,libcleat.so"]
     subprocess.run(command, cwd=source, env=env, check=True)
-    subprocess.run(["cargo", "build", "--locked", "--release", "--target-dir", str(source / "target"), "-p", "cleat", "--bin", "cleat"], cwd=source, env=env, check=True)
+    subprocess.run(["cargo", "build", "--locked", "--release", "--target-dir", str(source / "target"), "-p", "cleat", "--features", "ghostty-vt", "--bin", "cleat"], cwd=source, env=env, check=True)
     (prefix / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / "target/release/cleat", prefix / "bin/cleat")
     (prefix / "include").mkdir(parents=True, exist_ok=True)
@@ -43,18 +54,26 @@ def prepare(source, prefix, pin):
     shutil.copy2(source / "target/release" / library, prefix / "lib" / library)
     if sys.platform == "darwin":
         subprocess.run(["install_name_tool", "-id", "@rpath/libcleat.dylib", str(prefix / "lib" / library)], check=True)
-    (prefix / "cleat.json").write_text(json.dumps(pin, indent=2) + "\n")
+    metadata = dict(pin)
+    if in_tree:
+        del metadata["repository"]
+        metadata.update(source="in-tree", revision=revision)
+    (prefix / "cleat.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", required=True, type=Path)
-    parser.add_argument("--source", type=Path, help="Explicit checkout at the pinned revision; otherwise clone it")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--in-tree", action="store_true", help="Use the sibling in the same Git work tree")
+    sources.add_argument("--source", type=Path, help="Explicit checkout at the pinned revision; otherwise clone it")
     args = parser.parse_args()
     if sys.platform not in ("darwin", "linux"):
         parser.error("Cleat currently supports macOS and Linux")
     pin = json.loads((ROOT / "profiles/cleat-dependency.json").read_text())
-    if args.source:
+    if args.in_tree:
+        prepare(ROOT.parent / "cleat", args.prefix.resolve(), pin, in_tree=True)
+    elif args.source:
         prepare(args.source.resolve(), args.prefix.resolve(), pin)
     else:
         with tempfile.TemporaryDirectory(prefix="katzensteg-cleat-") as tmp:
