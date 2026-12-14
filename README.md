@@ -121,3 +121,7 @@ Runtime logs go to `/tmp/katzensteg-*`.
 - `docs/launcher.md` - launcher and profile usage.
 - `docs/external-projects.md` - external app fork inventory.
 - `docs/development.md` - build, test, and logging notes.
+
+## License
+
+Dual-licensed under the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT license ([LICENSE-MIT](LICENSE-MIT)), at your option.
