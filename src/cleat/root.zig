@@ -128,7 +128,7 @@ test "pin rejects each incompatible ABI or protocol and carries both pairs" {
 }
 test "version output parses the pinned binary format and rejects missing or invalid protocol" {
     // Glue: the installed CLI reports a numeric protocol inside its build identity.
-    try std.testing.expectEqual(@as(u32, 11), try protocolVersion("cleat 0.1.0 (sha, release, opt 3, linux, protocol 11, vt ghostty)\n"));
-    for ([_][]const u8{ "", "cleat 0.1.0", "protocol ,", "protocol x,", "protocol 11" }) |text|
+    try std.testing.expectEqual(@as(u32, 16), try protocolVersion("cleat 0.1.0 (sha, release, opt 3, linux, protocol 16, vt ghostty)\n"));
+    for ([_][]const u8{ "", "cleat 0.1.0", "protocol ,", "protocol x,", "protocol 16" }) |text|
         try std.testing.expectError(error.InvalidVersion, protocolVersion(text));
 }
