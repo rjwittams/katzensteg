@@ -95,21 +95,39 @@ jobs:
           python3 scripts/katzensteg/test_vulkan_linux_wiring.py
           python3 scripts/katzensteg/test_vulkan_layer_windows_env.py
 
-      - name: Prepare optional Jackstay dependency
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.0
+      - name: Find the dependency sources
+        # In the monorepo tree katzensteg/ is a subdirectory of the Git work
+        # tree, beside cleat/ and jackstay/: build and test against those
+        # (--in-tree) rather than the pinned clones.
         run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          python3 scripts/katzensteg/prepare_jackstay.py --prefix /tmp/ks-jackstay
+          if [ -n "$(git rev-parse --show-prefix)" ]; then
+            echo "KATZENSTEG_IN_TREE=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prepare optional Jackstay dependency
+        # The pinned clone builds on Rust 1.98.0; the in-tree sibling builds on
+        # the tree's own rust-toolchain.toml.
+        run: |
+          if [ -n "${KATZENSTEG_IN_TREE:-}" ]; then
+            python3 scripts/katzensteg/prepare_jackstay.py --in-tree --prefix /tmp/ks-jackstay
+          else
+            rustup toolchain install 1.98.0 --profile minimal
+            RUSTUP_TOOLCHAIN=1.98.0 python3 scripts/katzensteg/prepare_jackstay.py --prefix /tmp/ks-jackstay
+          fi
 
       - name: Build and test Jackstay connectors
         run: |
           zig build -Djackstay=true -Djackstay-prefix=/tmp/ks-jackstay
           zig build test -Djackstay=true -Djackstay-prefix=/tmp/ks-jackstay
           python3 scripts/katzensteg/test_jackstay.py
-          git clone --no-checkout https://github.com/flotilla-org/jackstay.git /tmp/ks-jackstay-reference
-          git -C /tmp/ks-jackstay-reference checkout --detach "$(python3 -c 'import json; print(json.load(open("profiles/jackstay-dependency.json"))["revision"])')"
-          cmake -S /tmp/ks-jackstay-reference/tools/capture-viewer-sdl -B /tmp/ks-reference-viewer \
+          if [ -n "${KATZENSTEG_IN_TREE:-}" ]; then
+            jackstay_reference="$(cd ../jackstay && pwd)"
+          else
+            jackstay_reference=/tmp/ks-jackstay-reference
+            git clone --no-checkout https://github.com/flotilla-org/jackstay.git "$jackstay_reference"
+            git -C "$jackstay_reference" checkout --detach "$(python3 -c 'import json; print(json.load(open("profiles/jackstay-dependency.json"))["revision"])')"
+          fi
+          cmake -S "$jackstay_reference/tools/capture-viewer-sdl" -B /tmp/ks-reference-viewer \
             -DJACKSTAY_LIB=/tmp/ks-jackstay/lib/libjackstay.so \
             -DJACKSTAY_INCLUDE_DIR=/tmp/ks-jackstay/include
           cmake --build /tmp/ks-reference-viewer --target capture-viewer-sdl
@@ -120,8 +138,9 @@ jobs:
           python3 scripts/katzensteg/test_injected_io.py
 
       - name: Prepare optional cleat dependency
-        # cleat's own rust-toolchain.toml pins its Rust compiler; rustup selects it.
-        run: python3 scripts/katzensteg/prepare_cleat.py --prefix /tmp/ks-cleat
+        # cleat's own rust-toolchain.toml (the tree's, in the tree) pins its Rust
+        # compiler; rustup selects it.
+        run: python3 scripts/katzensteg/prepare_cleat.py ${KATZENSTEG_IN_TREE:+--in-tree} --prefix /tmp/ks-cleat
 
       - name: Build and test cleat provider
         # --summary all records in the log that test-cleat and its daemon scenario ran.
