@@ -319,6 +319,11 @@ zig build test -Dcleat=true -Dcleat-prefix=/tmp/ks-cleat
 ```
 
 `--in-tree` uses the clean sibling `cleat/` in the same Git work tree.
+In the monorepo tree, where `katzensteg/` sits beside `cleat/` and `jackstay/`,
+CI passes `--in-tree` to both helpers, so a pull request builds against the
+tree's own sources; the provider still checks the ABI and protocol in
+`profiles/cleat-dependency.json`, so a Cleat ABI change in the tree updates that
+file in the same change.
 
 Preparation builds the pinned Ghostty VT engine, cleat library, and cleat binary
 from `profiles/cleat-dependency.json`. It requires Git, Cargo/rustup (the pinned
