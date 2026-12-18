@@ -1,3 +1,5 @@
+> **This repository has moved into the flotilla monorepo, as `katzensteg/` in [flotilla-org/flotilla](https://github.com/flotilla-org/flotilla/tree/main/katzensteg).** Open pull requests there; pushes here are refused. Issues stay here for now.
+
 # Katzensteg
 
 Katzensteg puts native application graphics in your terminal.
